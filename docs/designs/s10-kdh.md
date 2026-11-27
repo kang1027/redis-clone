@@ -19,7 +19,7 @@
 
 - 스펙: https://redis.io/docs/latest/commands/keys/ · https://redis.io/docs/latest/commands/scan/ · https://redis.io/docs/latest/commands/type/
 - 정답지 Redis: 8.10.2
-- **실측 (release 빌드, Apple M4, 키 100만 개, 다른 손님이 `GET`을 1ms마다 보냄)**: `KEYS user:*` 한 번이 약 340ms이고 그동안 다른 손님의 `GET`이 최대 203ms 기다렸습니다. `SCAN COUNT 100`은 한 번에 약 57µs, 1만 번 불러 끝까지 도는 데 0.62초였고 그동안 `GET` 최대 대기는 3.8ms였습니다. 다 도는 데 걸리는 시간은 `SCAN`이 더 길지만, 남을 막는 시간은 50분의 1입니다
+- **실측 (release 빌드, Apple M4, 키 100만 개, 다른 손님이 `GET`을 1ms마다 보냄)**: `KEYS user:*` 한 번이 약 340ms이고 그동안 다른 손님의 `GET`이 최대 203ms 기다렸습니다. `SCAN COUNT 100`은 한 번 보내고 답을 받기까지 약 57µs(중앙값), 1만 번 불러 끝까지 도는 데 0.62초였고 그동안 `GET` 최대 대기는 3.8ms였습니다. 다 도는 데 걸리는 시간은 `SCAN`이 더 길지만, 남을 막는 시간은 50분의 1입니다. 락을 쥐는 시간 자체는 재지 않았습니다. 숫자는 한 번씩 잰 것입니다
 - 로드맵 완료 기준 "키 1만 개를 넣고 `SCAN`으로 전부 순회했을 때 누락이 없음"은 `src/command.rs` 단위 테스트가 봅니다. 도는 도중에 키를 넣고 지우는 경우도 따로 봅니다
 
 **빼기로 한 것:** `SCAN`의 `TYPE` 옵션과 `NOVALUES`, `HSCAN`·`SSCAN`·`ZSCAN`, `RANDOMKEY`, `FLUSHALL`. 구현 전에 사람에게 확인받지 않았습니다. S08과 같은 이유입니다.
