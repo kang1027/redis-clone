@@ -140,7 +140,7 @@ $ ./scripts/difftest.sh                      # 통과 532 / 실패 0 (이 중 09
 ```
 
 - **변이 확인:** `PERSIST`의 `touch`를 지우면, `EXEC` 안에서도 바로 넘기게 바꾸면, `EXEC` 안의 `BLPOP`이 명단에 오르게 두면 각각 테스트가 실패합니다
-- **금지 규칙:** 프로덕션 코드에 `unwrap()`, `expect(`, `unsafe` 0개. 복사는 `watch`(저장소 기록과 커넥션이 키를 각자 들고 있음), `mark_ready`, `serve_ready` 세 곳이고 이유를 주석에 적었습니다
+- **금지 규칙:** 프로덕션 코드에 `unwrap()`, `expect(`, `unsafe` 0개. 복사는 `watch`(저장소 기록과 커넥션이 키를 각자 들고 있음), `mark_ready`, `serve_ready` 세 곳입니다. `watch`와 `serve_ready`는 이 브랜치에 이유 주석이 있고, `mark_ready`의 주석은 S10 브랜치의 `76b3329`에서 붙였습니다
 
 ## 8. 다른 사람 문서를 읽고 (세션 직전에 채움)
 
