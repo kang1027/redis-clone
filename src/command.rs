@@ -201,15 +201,189 @@ pub fn build_reply(command: Vec<Vec<u8>>, db: &Db, now: Instant) -> Outcome {
     let Some(name) = parts.next() else {
         return Outcome::Reply(Vec::new());
     };
-
-    // `and_then`은 parse가 성공했을 때만 execute를 부릅니다. 어느 쪽에서 실패하든 에러는 여기 한 곳에서 응답으로 바뀝니다.
-    match Command::parse(name, parts.collect(), now).and_then(|command| command.execute(db, now)) {
+    let command = match Command::parse(name, parts.collect(), now) {
+        Ok(command) => command,
+        Err(error) => return Outcome::Reply(error_reply(&error.message())),
+    };
+    // `PING`, `ECHO`는 저장소를 안 봐서 락 없이 답합니다. 락을 잡으면 키가 많을 때
+    // 만료 청소나 `KEYS`가 락을 쥔 동안 `PING`도 같이 기다립니다.
+    if let Some(reply) = command.reply_without_store() {
+        return Outcome::Reply(reply);
+    }
+    // 그 밖에는 락을 커맨드 하나에 한 번, 여기서 잡습니다.
+    // 이 함수가 끝날 때 `entries`가 사라지면서 풀리므로, `BLPOP`이 자는 건 락이 풀린 다음입니다.
+    let mut entries = db.lock();
+    match command.execute(&mut entries, now, false) {
         Ok(outcome) => outcome,
         Err(error) => Outcome::Reply(error_reply(&error.message())),
     }
 }
 
+/// `EXEC`가 쌓아 둔 커맨드 하나를 실행합니다. 락은 `EXEC`가 이미 잡고 있어서 여기서 잡지 않습니다.
+/// 에러가 나도 응답 한 칸이 될 뿐이고, 앞뒤 커맨드는 그대로 실행됩니다. 되돌리기(롤백)는 없습니다.
+pub fn run_queued(command: Vec<Vec<u8>>, entries: &mut Entries, now: Instant) -> Vec<u8> {
+    match run(command, entries, now, true) {
+        Outcome::Reply(reply) => reply,
+        // `in_exec`이면 `execute`는 `Block`을 돌려주지 않습니다. 혹시 와도 기다리지 않는다는 규칙대로 nil 배열입니다.
+        Outcome::Block(_) => null_array(),
+    }
+}
+
+fn run(command: Vec<Vec<u8>>, entries: &mut Entries, now: Instant, in_exec: bool) -> Outcome {
+    let mut parts = command.into_iter();
+    // 빈 배열(`*0\r\n`)이나 빈 인라인 줄에는 진짜 Redis도 아무 응답을 하지 않습니다.
+    let Some(name) = parts.next() else {
+        return Outcome::Reply(Vec::new());
+    };
+    // `and_then`은 parse가 성공했을 때만 execute를 부릅니다. 어느 쪽에서 실패하든 에러는 여기 한 곳에서 응답으로 바뀝니다.
+    match Command::parse(name, parts.collect(), now)
+        .and_then(|command| command.execute(entries, now, in_exec))
+    {
+        Ok(outcome) => outcome,
+        Err(error) => Outcome::Reply(error_reply(&error.message())),
+    }
+}
+
+/// `EXEC`가 끝난 뒤, 락을 놓기 전에 부릅니다. `EXEC` 안에서 값이 들어온 키마다 아직 남은 값을 대기자에게 넘깁니다.
+/// 진짜 Redis도 이때 넘겨서, `EXEC` 안에서 `RPUSH` 뒤에 `LPOP`까지 했으면 대기자는 아무것도 못 받습니다.
+/// 대기자는 값이 들어온 키가 아니라 자기가 적은 키 순서대로 봅니다. (`BLPOP q6 q5`면 둘 다 찼을 때 q6)
+pub fn serve_ready(entries: &mut Entries, now: Instant) {
+    for key in entries.take_ready() {
+        // 맨 앞 대기자가 받을 수 있는 동안 계속 넘깁니다. 못 받으면 이 키의 줄은 거기서 멈춥니다.
+        while let Some(source) = entries.source_for_first_waiter(&key, now) {
+            let Some(waiter) = entries.take_waiter(&key) else {
+                break;
+            };
+            let end = waiter.end();
+            let Some(value) = pop_from(entries, &source, end, now) else {
+                break;
+            };
+            // 응답에 키 이름이 들어가서 한 벌 보냅니다. 못 보내면 되돌려 놓을 때 이름이 또 필요해서 복사합니다.
+            if let Err(value) = waiter.deliver(source.clone(), value) {
+                // 받는 쪽이 사라진 대기자입니다. 꺼낸 값을 같은 끝에 되돌려 놓습니다.
+                give_back(entries, source, value, end, now);
+            }
+        }
+    }
+}
+
+/// 리스트 `key`의 `end` 쪽에서 하나 꺼냅니다. 비면 키도 지웁니다.
+fn pop_from(entries: &mut Entries, key: &[u8], end: End, now: Instant) -> Option<Vec<u8>> {
+    let Some(Entry {
+        value: Value::List(list),
+        ..
+    }) = entries.live(key, now)
+    else {
+        return None;
+    };
+    let popped = pop(list, end);
+    if list.is_empty() {
+        entries.remove(key, now);
+    }
+    popped
+}
+
+/// `pop_from`으로 꺼낸 값을 되돌려 놓습니다. 그사이 키가 지워졌으면 새 리스트로 만듭니다.
+fn give_back(entries: &mut Entries, key: Vec<u8>, value: Vec<u8>, end: End, now: Instant) {
+    if let Some(Entry {
+        value: Value::List(list),
+        ..
+    }) = entries.live(&key, now)
+    {
+        match end {
+            End::Left => list.push_front(value),
+            End::Right => list.push_back(value),
+        }
+        return;
+    }
+    let value = Value::List(VecDeque::from([value]));
+    entries.insert(
+        key,
+        Entry {
+            value,
+            expires_at: None,
+        },
+    );
+}
+
+/// `MULTI` 중에 커맨드를 쌓기 전에 봅니다. 진짜 Redis처럼 **이름과 인자 개수만** 봅니다.
+/// 옵션 문법, 숫자, 타입은 `EXEC` 때 실행하면서 봅니다. 그래서 `INCRBY k abc`는 쌓이고 `SET k`는 안 쌓입니다.
+/// 걸리면 에러 문구(맨 앞 `-` 없이)를 돌려줍니다.
+pub fn precheck(command: &[Vec<u8>]) -> Result<(), Vec<u8>> {
+    let Some((name, args)) = command.split_first() else {
+        return Ok(());
+    };
+    let Some(arity) = arity(&name.to_ascii_uppercase()) else {
+        return Err(unknown_command_message(name, args));
+    };
+    let count = i64::try_from(command.len()).unwrap_or(i64::MAX);
+    let fits = if arity >= 0 {
+        count == arity
+    } else {
+        count >= -arity
+    };
+    if fits {
+        return Ok(());
+    }
+    let name = String::from_utf8_lossy(&name.to_ascii_lowercase()).into_owned();
+    Err(format!("ERR wrong number of arguments for '{name}' command").into_bytes())
+}
+
+/// 진짜 Redis의 `COMMAND INFO`에 나오는 인자 개수입니다. 커맨드 이름도 한 칸으로 셉니다.
+/// 양수는 딱 그 개수, 음수는 "적어도 그 개수"입니다. `SET`은 -3이라 `SET k v` 이상이면 통과합니다.
+/// `parse`의 인자 개수 검사보다 느슨합니다. `HSET h a 1 b`(-4를 넘김)는 여기를 통과하고 `EXEC` 때 에러가 납니다.
+fn arity(name: &[u8]) -> Option<i64> {
+    let arity = match name {
+        b"PING" => -1,
+        b"ECHO" => 2,
+        b"SET" => -3,
+        b"GET" => 2,
+        b"DEL" | b"EXISTS" => -2,
+        b"EXPIRE" => -3,
+        b"TTL" | b"PERSIST" => 2,
+        b"DBSIZE" => 1,
+        b"INCR" | b"DECR" => 2,
+        b"INCRBY" => 3,
+        b"LPUSH" | b"RPUSH" => -3,
+        b"LPOP" | b"RPOP" => -2,
+        b"LRANGE" => 4,
+        b"LLEN" => 2,
+        b"BLPOP" | b"BRPOP" => -3,
+        b"HSET" => -4,
+        b"HGET" => 3,
+        b"HGETALL" => 2,
+        b"HDEL" => -3,
+        b"HINCRBY" => 4,
+        b"MULTI" | b"EXEC" | b"DISCARD" => 1,
+        b"WATCH" => -2,
+        _ => return None,
+    };
+    Some(arity)
+}
+
+fn unknown_command_message(name: &[u8], args: &[Vec<u8>]) -> Vec<u8> {
+    let mut message = format!("ERR unknown command '{}'", String::from_utf8_lossy(name));
+    if !args.is_empty() {
+        message.push_str(", with args beginning with: ");
+        for argument in args {
+            // 진짜 Redis는 인자마다 뒤에 공백을 하나씩 붙입니다.
+            message.push_str(&format!("'{}' ", String::from_utf8_lossy(argument)));
+        }
+    }
+    message.into_bytes()
+}
+
 impl Command {
+    /// 저장소를 안 보는 커맨드의 응답입니다. 그 밖의 커맨드는 None입니다.
+    /// `EXEC` 안에서는 락을 이미 잡고 있어서 `execute`의 같은 갈래가 답합니다.
+    fn reply_without_store(&self) -> Option<Vec<u8>> {
+        match self {
+            Command::Ping(None) => Some(b"+PONG\r\n".to_vec()),
+            Command::Ping(Some(message)) | Command::Echo(message) => Some(bulk_string(message)),
+            _ => None,
+        }
+    }
+
     /// 인자 개수, 옵션 문법, 인자로 온 숫자는 여기서 전부 확인합니다.
     /// `execute`에서 나는 에러는 저장된 값을 봐야 알 수 있는 것(WRONGTYPE, `INCR` 계열의 숫자 에러)뿐입니다.
     /// 그래서 인자 에러가 언제나 타입 에러보다 먼저 나갑니다. (`LRANGE 문자열키 abc 1` → not an integer)
@@ -361,9 +535,17 @@ impl Command {
         }
     }
 
-    /// 저장소가 필요한 커맨드만 락을 잡습니다. 락은 각 갈래 안의 `entries`가 사라질 때 풀립니다.
+    /// 락은 부르는 쪽이 잡아서 `entries`로 넘깁니다. 여기서는 잡지도 풀지도 않습니다.
     /// 키를 읽을 때는 항상 `live`를 거칩니다. 만료된 키는 거기서 지워지고 없는 키로 보입니다.
-    fn execute(self, db: &Db, now: Instant) -> Result<Outcome, CommandError> {
+    /// 키를 실제로 바꾼 쓰기는 `touch`를 부릅니다. 그 키를 `WATCH`한 커넥션의 `EXEC`가 이걸로 깨집니다.
+    /// 아무것도 안 바뀐 경우(`SET NX` 실패, 없는 키 `DEL`, WRONGTYPE)는 부르지 않습니다.
+    /// `in_exec`이면 `EXEC` 안에서 도는 중입니다. 기다리지 않고, 대기자에게 바로 넘기지도 않습니다.
+    fn execute(
+        self,
+        entries: &mut Entries,
+        now: Instant,
+        in_exec: bool,
+    ) -> Result<Outcome, CommandError> {
         // 성공한 응답은 맨 아래에서 한 번에 `Ok`로 감쌉니다. 실패는 각 갈래에서 `?`로 바로 빠져나갑니다.
         let reply = match self {
             Command::Ping(None) => b"+PONG\r\n".to_vec(),
@@ -375,7 +557,6 @@ impl Command {
                 condition,
                 expires_at,
             } => {
-                let mut entries = db.lock();
                 // 있는지 보기와 쓰기가 락 한 번 안에서 끝납니다. 그 사이에 다른 커넥션이 끼어들 수 없어서
                 // `SET lock v NX`가 "먼저 온 한 명만 성공"하는 락이 됩니다.
                 let exists = entries.live(&key, now).is_some();
@@ -389,12 +570,13 @@ impl Command {
                 }
                 // key와 value를 복사하지 않고 저장소로 옮깁니다. 있던 값과 TTL은 통째로 바뀝니다.
                 // 있던 값이 리스트여도 따지지 않고 덮어씁니다. SET은 WRONGTYPE을 내지 않습니다.
+                // `insert`가 key를 가져가기 전에 `touch`합니다. 같은 값으로 덮어써도 바뀐 것으로 봅니다.
+                entries.touch(&key);
                 let value = Value::Str(value);
                 entries.insert(key, Entry { value, expires_at });
                 b"+OK\r\n".to_vec()
             }
             Command::Get { key } => {
-                let mut entries = db.lock();
                 // 값을 저장소 밖으로 복사해 꺼내지 않고, 락을 잡은 채 바로 응답 바이트로 씁니다.
                 match entries.live(&key, now) {
                     Some(entry) => bulk_string(as_string(&mut entry.value)?),
@@ -402,18 +584,17 @@ impl Command {
                 }
             }
             Command::Del(keys) => {
-                let mut entries = db.lock();
                 let mut deleted = 0;
                 // 같은 키가 두 번 오면 두 번째에는 이미 지워져 있어서 세지 않습니다. (`DEL k k` → 1)
                 for key in &keys {
                     if entries.remove(key, now) {
+                        entries.touch(key);
                         deleted += 1;
                     }
                 }
                 integer(deleted)
             }
             Command::Exists(keys) => {
-                let mut entries = db.lock();
                 let mut found = 0;
                 // DEL과 달리 같은 키가 여러 번 오면 그만큼 셉니다. (`EXISTS k k` → 2)
                 for key in &keys {
@@ -424,22 +605,25 @@ impl Command {
                 integer(found)
             }
             Command::Expire { key, at } => {
-                let mut entries = db.lock();
                 // 이미 지난 시각이면 TTL을 거는 대신 바로 지웁니다. 키가 있었으면 1입니다. (`EXPIRE k 0` → 1)
                 if at <= now {
                     let removed = entries.remove(&key, now);
+                    if removed {
+                        entries.touch(&key);
+                    }
                     return Ok(Outcome::Reply(integer(i64::from(removed))));
                 }
                 match entries.live(&key, now) {
                     Some(entry) => {
                         entry.expires_at = Some(at);
+                        // `entry`를 다 쓴 뒤라 `entries`를 다시 빌릴 수 있습니다.
+                        entries.touch(&key);
                         integer(1)
                     }
                     None => integer(0),
                 }
             }
             Command::Ttl { key } => {
-                let mut entries = db.lock();
                 // 바깥 Option은 키가 있는지, 안쪽 Option은 TTL이 걸려 있는지입니다.
                 match entries.live(&key, now).map(|entry| entry.expires_at) {
                     None => integer(-2),
@@ -452,29 +636,34 @@ impl Command {
                 }
             }
             Command::Persist { key } => {
-                let mut entries = db.lock();
                 match entries.live(&key, now) {
                     // `take`는 TTL을 꺼내고 그 자리를 None으로 비웁니다. 꺼낸 게 있었으면 1입니다.
-                    Some(entry) => integer(i64::from(entry.expires_at.take().is_some())),
+                    Some(entry) => {
+                        let had_ttl = entry.expires_at.take().is_some();
+                        if had_ttl {
+                            entries.touch(&key);
+                        }
+                        integer(i64::from(had_ttl))
+                    }
                     None => integer(0),
                 }
             }
             // 만료됐지만 아직 안 지워진 키도 셉니다. 진짜 Redis도 같아서, active expiration이 없으면 줄지 않습니다.
-            Command::DbSize => integer(i64::try_from(db.lock().count()).unwrap_or(i64::MAX)),
+            Command::DbSize => integer(i64::try_from(entries.count()).unwrap_or(i64::MAX)),
             Command::IncrBy { key, delta } => {
-                let mut entries = db.lock();
                 // 읽기, 더하기, 쓰기가 락 한 번 안에서 끝납니다. 앱이 GET → +1 → SET으로 나눠 보내면
                 // 그 사이에 다른 커넥션이 끼어들어 값을 잃어버립니다(lost update). 이걸 막는 게 INCR입니다.
-                integer(incr_by(&mut entries, key, delta, now)?)
+                integer(incr_by(entries, key, delta, now)?)
             }
             Command::Push { key, values, end } => {
-                let mut entries = db.lock();
                 let length = match entries.live(&key, now) {
                     Some(entry) => {
                         // 넣고 빼도 `entry.expires_at`은 건드리지 않아서 걸려 있던 TTL이 그대로입니다.
                         let list = as_list(&mut entry.value)?;
                         push_all(list, values, end);
-                        list.len()
+                        let length = list.len();
+                        entries.touch(&key);
+                        length
                     }
                     None => {
                         let mut list = VecDeque::new();
@@ -482,8 +671,14 @@ impl Command {
                         // 응답할 길이는 넣기를 다 끝낸 이 시점의 길이입니다. 대기자가 가져가는 건 그다음입니다.
                         // 그래서 대기자가 있어도 `RPUSH q a b c`의 응답은 3입니다.
                         let length = list.len();
+                        entries.touch(&key);
                         // 대기자는 리스트가 없을 때만 명단에 올라가므로, 넘겨줄 일은 새로 만드는 이 갈래에서만 생깁니다.
-                        hand_off(&mut entries, &key, &mut list);
+                        // `EXEC` 안에서는 넘기지 않고 적어만 둡니다. 뒤에 쌓인 `LPOP`이 먼저 가져갈 수 있어야 합니다.
+                        if in_exec {
+                            entries.mark_ready(&key);
+                        } else {
+                            hand_off(entries, &key, &mut list);
+                        }
                         // 대기자들이 다 가져갔으면 빈 리스트를 저장하지 않습니다.
                         if !list.is_empty() {
                             let value = Value::List(list);
@@ -496,7 +691,6 @@ impl Command {
                 integer(i64::try_from(length).unwrap_or(i64::MAX))
             }
             Command::Pop { key, end } => {
-                let mut entries = db.lock();
                 let Some(entry) = entries.live(&key, now) else {
                     return Ok(Outcome::Reply(null_bulk_string()));
                 };
@@ -507,13 +701,15 @@ impl Command {
                 if list.is_empty() {
                     entries.remove(&key, now);
                 }
+                if popped.is_some() {
+                    entries.touch(&key);
+                }
                 match popped {
                     Some(value) => bulk_string(&value),
                     None => null_bulk_string(),
                 }
             }
             Command::LRange { key, start, stop } => {
-                let mut entries = db.lock();
                 // 없는 키는 nil이 아니라 빈 배열입니다.
                 let Some(entry) = entries.live(&key, now) else {
                     return Ok(Outcome::Reply(array_header(0)));
@@ -531,7 +727,6 @@ impl Command {
                 reply
             }
             Command::LLen { key } => {
-                let mut entries = db.lock();
                 let length = match entries.live(&key, now) {
                     Some(entry) => as_list(&mut entry.value)?.len(),
                     None => 0,
@@ -543,7 +738,6 @@ impl Command {
                 end,
                 deadline,
             } => {
-                let mut entries = db.lock();
                 // 앞 키부터 보고, 처음으로 차 있는 리스트에서 꺼냅니다. 여기까지는 `LPOP`과 같습니다.
                 for key in &keys {
                     let Some(entry) = entries.live(key, now) else {
@@ -556,8 +750,14 @@ impl Command {
                         entries.remove(key, now);
                     }
                     if let Some(value) = popped {
+                        entries.touch(key);
                         return Ok(Outcome::Reply(key_and_value(key, &value)));
                     }
+                }
+                // `EXEC` 안의 `BLPOP`은 기다리지 않습니다. 비어 있으면 timeout이 다 된 것처럼 바로 nil 배열입니다.
+                // 명단에도 올리지 않습니다. 올리면 아무도 안 받는 대기자가 다음에 들어오는 값을 가져갑니다.
+                if in_exec {
+                    return Ok(Outcome::Reply(null_array()));
                 }
                 // 전부 비어 있습니다. 우편함을 하나 만들어 보내는 쪽은 명단에 걸고, 받는 쪽은 들고 나갑니다.
                 // "비었는지 확인"과 "명단에 올리기"가 같은 락 안이라, 그 사이에 들어온 값을 놓칠 수 없습니다.
@@ -571,13 +771,17 @@ impl Command {
                 }));
             }
             Command::HSet { key, pairs } => {
-                let mut entries = db.lock();
                 let added = match entries.live(&key, now) {
                     // 걸려 있던 TTL은 그대로입니다. 바뀌는 건 해시 안의 줄뿐입니다.
-                    Some(entry) => set_fields(as_hash(&mut entry.value)?, pairs),
+                    Some(entry) => {
+                        let added = set_fields(as_hash(&mut entry.value)?, pairs);
+                        entries.touch(&key);
+                        added
+                    }
                     None => {
                         let mut fields = Vec::new();
                         let added = set_fields(&mut fields, pairs);
+                        entries.touch(&key);
                         let value = Value::Hash(fields);
                         entries.insert(
                             key,
@@ -592,7 +796,6 @@ impl Command {
                 integer(added)
             }
             Command::HGet { key, field } => {
-                let mut entries = db.lock();
                 let Some(entry) = entries.live(&key, now) else {
                     return Ok(Outcome::Reply(null_bulk_string()));
                 };
@@ -603,7 +806,6 @@ impl Command {
                 }
             }
             Command::HGetAll { key } => {
-                let mut entries = db.lock();
                 // 없는 키는 nil이 아니라 빈 배열입니다. `LRANGE`와 같습니다.
                 let Some(entry) = entries.live(&key, now) else {
                     return Ok(Outcome::Reply(array_header(0)));
@@ -621,7 +823,6 @@ impl Command {
                 key,
                 fields: targets,
             } => {
-                let mut entries = db.lock();
                 let Some(entry) = entries.live(&key, now) else {
                     return Ok(Outcome::Reply(integer(0)));
                 };
@@ -640,16 +841,23 @@ impl Command {
                 if fields.is_empty() {
                     entries.remove(&key, now);
                 }
+                if removed > 0 {
+                    entries.touch(&key);
+                }
                 integer(removed)
             }
             Command::HIncrBy { key, field, delta } => {
-                let mut entries = db.lock();
                 let next = match entries.live(&key, now) {
-                    Some(entry) => incr_field(as_hash(&mut entry.value)?, field, delta)?,
+                    Some(entry) => {
+                        let next = incr_field(as_hash(&mut entry.value)?, field, delta)?;
+                        entries.touch(&key);
+                        next
+                    }
                     None => {
                         // 빈 줄에서 시작하면 0 + delta라서 실패할 수 없습니다.
                         let mut fields = Vec::new();
                         let next = incr_field(&mut fields, field, delta)?;
+                        entries.touch(&key);
                         let value = Value::Hash(fields);
                         entries.insert(
                             key,
@@ -679,6 +887,7 @@ fn incr_by(
 ) -> Result<i64, CommandError> {
     let Some(entry) = entries.live(&key, now) else {
         // 없는 키(만료된 키 포함)는 0에서 시작합니다. 0 + delta는 넘칠 수 없습니다.
+        entries.touch(&key);
         let value = Value::Str(delta.to_string().into_bytes());
         entries.insert(
             key,
@@ -694,6 +903,7 @@ fn incr_by(
     let next = current.checked_add(delta).ok_or(CommandError::Overflow)?;
     // `bytes`는 저장소 안의 값을 가리키는 빌림입니다. `*`로 그 자리에 새 값을 써넣습니다.
     *bytes = next.to_string().into_bytes();
+    entries.touch(&key);
     Ok(next)
 }
 
@@ -982,18 +1192,7 @@ fn parse_integer(bytes: &[u8]) -> Option<i64> {
 impl CommandError {
     fn message(&self) -> Vec<u8> {
         match self {
-            CommandError::Unknown { name, args } => {
-                let mut message =
-                    format!("ERR unknown command '{}'", String::from_utf8_lossy(name));
-                if !args.is_empty() {
-                    message.push_str(", with args beginning with: ");
-                    for argument in args {
-                        // 진짜 Redis는 인자마다 뒤에 공백을 하나씩 붙입니다.
-                        message.push_str(&format!("'{}' ", String::from_utf8_lossy(argument)));
-                    }
-                }
-                message.into_bytes()
-            }
+            CommandError::Unknown { name, args } => unknown_command_message(name, args),
             CommandError::WrongArity(name) => {
                 format!("ERR wrong number of arguments for '{name}' command").into_bytes()
             }

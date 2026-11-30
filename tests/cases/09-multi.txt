@@ -1,0 +1,33 @@
+# 세션 9: MULTI / EXEC / DISCARD / WATCH
+#
+# 주의: 이 파일은 한 줄마다 redis-cli를 새로 띄워서, 줄이 바뀌면 MULTI 상태도 WATCH도 사라집니다.
+#       그래서 여기에는 "트랜잭션 밖에서 잘못 쓴 경우"만 있습니다.
+#       쌓기, EXEC, WATCH가 깨지는 장면은 tests/transaction.rs 와 src/transaction.rs 의 단위 테스트에 있습니다.
+#       키 이름은 전부 m9: 로 시작합니다.
+
+# MULTI 없이 EXEC, DISCARD
+EXEC
+DISCARD
+exec
+discard
+
+# 혼자 보내면 OK입니다. 그 뒤 연결이 끊기면서 트랜잭션도 사라집니다
+MULTI
+WATCH m9:k
+WATCH m9:a m9:b m9:a
+EXISTS m9:k
+
+# 인자 개수. EXEC에 인자를 붙이면 MULTI 밖에서도 EXECABORT 모양입니다
+MULTI x
+EXEC x
+DISCARD x
+WATCH
+
+# 트랜잭션 밖의 보통 커맨드는 그대로입니다
+SET m9:k v
+GET m9:k
+PING
+
+# 이 파일이 남긴 키를 지웁니다
+DEL m9:k
+DBSIZE

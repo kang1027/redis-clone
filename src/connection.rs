@@ -5,10 +5,11 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::command::{Outcome, build_reply};
+use crate::command::Outcome;
 use crate::db::Db;
 use crate::reply::error_reply;
 use crate::resp::{Parsed, parse_command};
+use crate::transaction::Transaction;
 
 /// 커넥션 하나가 들고 다니는 상태입니다.
 pub struct Connection {
@@ -18,6 +19,8 @@ pub struct Connection {
     buffer: Vec<u8>,
     // 모든 커넥션이 같은 저장소 하나를 가리킵니다. 커넥션마다 따로 두면 다른 커넥션의 SET이 안 보입니다.
     db: Arc<Db>,
+    // `MULTI`로 쌓은 명령과 `WATCH`한 키입니다. 저장소와 달리 커넥션마다 따로입니다.
+    transaction: Transaction,
 }
 
 impl Connection {
@@ -26,6 +29,7 @@ impl Connection {
             stream,
             buffer: Vec::new(),
             db,
+            transaction: Transaction::default(),
         }
     }
 
@@ -75,7 +79,8 @@ impl Connection {
                 Parsed::Complete(command, consumed) => {
                     cursor += consumed;
                     // 시각은 명령마다 한 번 잽니다. 진짜 Redis도 명령 하나 안에서는 같은 시각을 씁니다.
-                    match build_reply(command, &self.db, Instant::now()) {
+                    // `self.transaction`(고침)과 `self.db`(읽기)는 서로 다른 필드라 동시에 빌릴 수 있습니다.
+                    match self.transaction.handle(command, &self.db, Instant::now()) {
                         Outcome::Reply(reply) => replies.extend_from_slice(&reply),
                         Outcome::Block(blocked) => {
                             // 자기 전에, 앞 명령들의 응답부터 보냅니다. 안 그러면 `PING`과 `BLPOP q 0`을
@@ -109,5 +114,13 @@ impl Connection {
         self.buffer.drain(..cursor);
 
         (replies, fatal)
+    }
+}
+
+/// 커넥션이 사라질 때 저절로 불립니다. `run`이 어느 길로 끝나든(상대가 닫음, 읽기 실패, 프로토콜 에러) 여기를 지납니다.
+/// `WATCH` 기록을 안 지우면, 끊긴 커넥션이 보던 키가 저장소에 영영 남습니다.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.transaction.close(&self.db);
     }
 }

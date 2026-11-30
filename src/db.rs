@@ -84,6 +84,19 @@ pub struct Entries {
     /// 키마다 서 있는 사람 줄입니다. 번호표만 먼저 온 순서대로 들어 있습니다.
     queues: HashMap<Vec<u8>, VecDeque<u64>>,
     next_waiter_id: u64,
+    /// `EXEC` 안에서 값이 들어왔는데 아직 대기자에게 못 넘긴 키입니다. 들어온 순서대로입니다.
+    /// 진짜 Redis는 `EXEC` 중에는 넘기지 않고, `EXEC`가 다 끝난 뒤 남아 있는 값만 넘깁니다.
+    ready: Vec<Vec<u8>>,
+    /// 누군가 `WATCH` 중인 키 → 그 키가 지금까지 몇 번 바뀌었는지입니다. 아무도 안 보는 키는 여기 없습니다.
+    watched: HashMap<Vec<u8>, Watched>,
+}
+
+/// `WATCH` 중인 키 하나의 기록입니다.
+struct Watched {
+    /// 이 키를 보고 있는 커넥션 수입니다. 0이 되면 기록을 지웁니다.
+    watchers: usize,
+    /// 쓰기 커맨드가 이 키를 바꿀 때마다 1씩 오릅니다. 커넥션은 `WATCH` 때 본 숫자와 `EXEC` 때 숫자를 비교합니다.
+    version: u64,
 }
 
 impl Entries {
@@ -166,10 +179,87 @@ impl Entries {
         }
     }
 
+    /// `key` 줄 맨 앞 대기자가 지금 꺼낼 수 있는 키입니다. 그 대기자가 적은 키 순서대로, 처음 차 있는 리스트를 고릅니다.
+    /// 진짜 Redis는 대기자를 깨울 때 그 `BLPOP`을 다시 돌리는 셈이라, 값이 들어온 키가 아니라 대기자의 키 순서를 따릅니다.
+    /// 고른 키를 복사해서 돌려줍니다. 빌린 채로 두면 꺼내러 갈 때 저장소를 고칠 수 없습니다.
+    pub fn source_for_first_waiter(&self, key: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let id = self.queues.get(key)?.front()?;
+        let waiter = self.waiters.get(id)?;
+        waiter
+            .keys
+            .iter()
+            .find(|candidate| {
+                self.map.get(candidate.as_slice()).is_some_and(|entry| {
+                    !entry.is_expired(now)
+                        && matches!(&entry.value, Value::List(list) if !list.is_empty())
+                })
+            })
+            .cloned()
+    }
+
+    /// `EXEC` 안에서 이 키에 값이 들어왔다고 적어 둡니다. 기다리는 사람이 없으면 적지 않습니다.
+    pub fn mark_ready(&mut self, key: &[u8]) {
+        if self.queues.contains_key(key) && !self.ready.iter().any(|ready| ready == key) {
+            self.ready.push(key.to_vec());
+        }
+    }
+
+    /// 적어 둔 키를 전부 꺼냅니다. `take`는 그 자리를 빈 `Vec`으로 바꿔 놓습니다.
+    pub fn take_ready(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.ready)
+    }
+
+    /// `WATCH`할 때 부릅니다. 이 키의 지금 버전을 돌려줍니다.
+    pub fn watch(&mut self, key: &[u8]) -> u64 {
+        if let Some(watched) = self.watched.get_mut(key) {
+            watched.watchers += 1;
+            return watched.version;
+        }
+        // 처음 보는 키만 복사해서 기록을 만듭니다. 커넥션도 키를 들고 있어야 해서 주인이 둘입니다.
+        let watched = Watched {
+            watchers: 1,
+            version: 0,
+        };
+        self.watched.insert(key.to_vec(), watched);
+        0
+    }
+
+    /// `EXEC`, `DISCARD`, 연결 끊김 때 부릅니다. 마지막으로 보던 커넥션이 빠지면 기록도 지웁니다.
+    pub fn unwatch(&mut self, key: &[u8]) {
+        let Some(watched) = self.watched.get_mut(key) else {
+            return;
+        };
+        watched.watchers = watched.watchers.saturating_sub(1);
+        if watched.watchers == 0 {
+            self.watched.remove(key);
+        }
+    }
+
+    /// `WATCH` 때 본 버전과 지금 버전이 다르면 그 사이에 누군가(자기 자신 포함) 이 키를 바꾼 것입니다.
+    pub fn changed_since(&self, key: &[u8], seen: u64) -> bool {
+        self.watched
+            .get(key)
+            .is_none_or(|watched| watched.version != seen)
+    }
+
+    /// 쓰기 커맨드가 키를 실제로 바꿨을 때 부릅니다. 보는 사람이 없으면 아무것도 안 합니다.
+    /// 만료로 지워질 때는 부르지 않습니다. 진짜 Redis 8도 만료만으로는 `EXEC`를 깨지 않습니다.
+    pub fn touch(&mut self, key: &[u8]) {
+        if let Some(watched) = self.watched.get_mut(key) {
+            watched.version = watched.version.wrapping_add(1);
+        }
+    }
+
     /// 테스트가 "대기자가 명단에 올라갔는지"를 sleep 없이 확인하는 데 씁니다.
     #[cfg(test)]
     pub fn waiter_count(&self) -> usize {
         self.waiters.len()
+    }
+
+    /// 테스트가 "끊긴 커넥션의 WATCH 기록이 남지 않았는지"를 확인하는 데 씁니다.
+    #[cfg(test)]
+    pub fn watched_count(&self) -> usize {
+        self.watched.len()
     }
 }
 

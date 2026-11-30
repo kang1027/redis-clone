@@ -3,6 +3,7 @@ mod connection;
 mod db;
 mod reply;
 mod resp;
+mod transaction;
 
 use std::net::TcpListener;
 use std::sync::Arc;
