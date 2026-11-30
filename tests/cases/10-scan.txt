@@ -1,0 +1,90 @@
+# 세션 10: KEYS / SCAN / TYPE (DBSIZE는 S04에서 만들었습니다)
+#
+# 주의: 키가 둘 이상 나오는 KEYS/SCAN 줄은 넣지 않습니다. 순서가 진짜 Redis 안쪽 해시 테이블 순서라 맞출 수 없습니다.
+#       여러 키를 다 돌았을 때 빠짐이 없는지는 src/command.rs 단위 테스트(키 1만 개)에서 봅니다.
+#       SCAN의 커서 숫자도 진짜 Redis와 다릅니다. 그래서 COUNT를 크게 줘서 커서가 0으로 끝나는 줄만 넣습니다.
+#       difftest는 줄을 따옴표 없이 셸에 넘깁니다. `KEYS *`처럼 쓰면 셸이 현재 폴더 파일 이름으로 바꿔 버려서,
+#       패턴은 전부 파일 이름과 겹칠 수 없는 s10: 로 시작합니다.
+#       대괄호가 깨진 패턴 같은 별난 경우는 src/glob.rs 단위 테스트에 있습니다.
+
+# 빈 저장소
+SCAN 0
+SCAN 0 COUNT 1000
+KEYS s10:*
+# 키가 있을 때 이 커서를 보내면 진짜 Redis는 마지막 버킷을 보는데, 거기 어느 키가 있는지가 실행마다 달라서 빈 저장소에서만 봅니다
+SCAN 18446744073709551615
+
+# 키 하나
+SET s10:abc v
+KEYS s10:*
+KEYS s10:abc
+KEYS s10:a?c
+KEYS s10:a[bx]c
+KEYS s10:a[^b]c
+KEYS s10:a[a-c]c
+KEYS s10:a[c-a]c
+KEYS s10:*c
+KEYS s10:a*b
+KEYS S10:*
+SCAN 0
+SCAN 0 MATCH s10:a* COUNT 1000
+SCAN 0 match s10:a* count 1000
+SCAN 0 COUNT 1000 MATCH s10:a*
+SCAN 0 MATCH s10:zzz COUNT 1000
+SCAN 0 MATCH nope MATCH s10:abc COUNT 1000
+
+# 종류가 다른 키가 섞여도 패턴으로 하나만 고릅니다
+RPUSH s10:list a
+HSET s10:hash f v
+KEYS s10:l*
+KEYS s10:h???
+SCAN 0 MATCH s10:li* COUNT 1000
+DBSIZE
+
+# TYPE
+TYPE s10:abc
+TYPE s10:list
+TYPE s10:hash
+TYPE s10:none
+type s10:abc
+
+# 만료된 키는 나오지 않습니다
+SET s10:exp v PX 50
+SLEEP 0.1
+KEYS s10:e*
+SCAN 0 MATCH s10:e* COUNT 1000
+TYPE s10:exp
+
+# 커서
+SCAN abc
+SCAN -1
+SCAN 1a
+SCAN 1.0
+SCAN 18446744073709551616
+SCAN 01 MATCH s10:zzz COUNT 1000
+SCAN +0 MATCH s10:zzz COUNT 1000
+
+# 옵션 에러. 앞에서부터 보고 처음 걸린 것 하나만 나갑니다
+SCAN 0 COUNT 0
+SCAN 0 COUNT -1
+SCAN 0 COUNT abc
+SCAN 0 COUNT +5
+SCAN 0 COUNT 9223372036854775808
+SCAN 0 COUNT
+SCAN 0 MATCH
+SCAN 0 FOO
+SCAN 0 FOO bar
+SCAN abc COUNT 0
+SCAN 0 COUNT abc FOO
+SCAN 0 FOO COUNT abc
+
+# 인자 개수
+KEYS
+KEYS a b
+SCAN
+TYPE
+TYPE a b
+
+# 이 파일이 남긴 키를 지웁니다
+DEL s10:abc s10:list s10:hash
+DBSIZE

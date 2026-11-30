@@ -1,6 +1,7 @@
 mod command;
 mod connection;
 mod db;
+mod glob;
 mod reply;
 mod resp;
 mod transaction;

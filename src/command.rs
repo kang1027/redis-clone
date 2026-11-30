@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::db::{Db, Delivery, End, Entries, Entry, Value};
+use crate::glob;
 use crate::reply::{array_header, bulk_string, error_reply, integer, null_array, null_bulk_string};
 
 /// 인자 개수 검사를 통과한 커맨드입니다.
@@ -93,6 +94,19 @@ enum Command {
         key: Vec<u8>,
         field: Vec<u8>,
         delta: i64,
+    },
+    Keys {
+        pattern: Vec<u8>,
+    },
+    Scan {
+        cursor: u64,
+        /// `MATCH`가 없으면 None입니다. 전부 맞는 것으로 봅니다.
+        pattern: Option<Vec<u8>>,
+        /// 한 번에 훑을 키 수입니다. 1 이상입니다. 돌려주는 키 수가 아니라 훑는 수라서, `MATCH`가 있으면 더 적게 나옵니다.
+        count: usize,
+    },
+    Type {
+        key: Vec<u8>,
     },
 }
 
@@ -192,6 +206,8 @@ enum CommandError {
     TimeoutOutOfRange,
     /// `HINCRBY`로 더하려는 필드의 값이 정수가 아닙니다. 인자가 정수가 아닐 때(`NotInteger`)와 문구가 다릅니다.
     HashValueNotInteger,
+    /// `SCAN`의 커서가 숫자가 아니거나 음수입니다.
+    InvalidCursor,
 }
 
 /// `now`는 이 명령을 처리하는 시각입니다. 테스트는 여기에 "200초 뒤"를 넘겨서 sleep 없이 만료를 확인합니다.
@@ -356,6 +372,8 @@ fn arity(name: &[u8]) -> Option<i64> {
         b"HINCRBY" => 4,
         b"MULTI" | b"EXEC" | b"DISCARD" => 1,
         b"WATCH" => -2,
+        b"KEYS" | b"TYPE" => 2,
+        b"SCAN" => -2,
         _ => return None,
     };
     Some(arity)
@@ -530,6 +548,15 @@ impl Command {
                     Ok(Command::HIncrBy { key, field, delta })
                 }
                 Err(_) => Err(CommandError::WrongArity("hincrby")),
+            },
+            b"KEYS" => match <[Vec<u8>; 1]>::try_from(args) {
+                Ok([pattern]) => Ok(Command::Keys { pattern }),
+                Err(_) => Err(CommandError::WrongArity("keys")),
+            },
+            b"SCAN" => parse_scan(args),
+            b"TYPE" => match <[Vec<u8>; 1]>::try_from(args) {
+                Ok([key]) => Ok(Command::Type { key }),
+                Err(_) => Err(CommandError::WrongArity("type")),
             },
             _ => Err(CommandError::Unknown { name, args }),
         }
@@ -871,6 +898,50 @@ impl Command {
                 };
                 integer(next)
             }
+            Command::Keys { pattern } => {
+                // 저장소 전체를 락을 쥔 채로 한 번에 훑습니다. 키가 100만 개면 그동안 다른 커넥션은 전부 기다립니다.
+                // 운영 중에 `KEYS *`를 쓰면 안 되는 이유가 이 갈래입니다.
+                let found: Vec<&[u8]> = entries
+                    .keys(now)
+                    .filter(|key| glob::matches(&pattern, key))
+                    .collect();
+                bulk_array(&found)
+            }
+            Command::Scan {
+                cursor,
+                pattern,
+                count,
+            } => {
+                // 훑는 건 `count`개뿐이라 락을 쥐는 시간이 키 개수와 상관없습니다. 나머지는 다음 `SCAN`이 이어서 봅니다.
+                let (next, visited) = entries.scan(cursor, count, now);
+                // `MATCH`는 훑은 다음에 거릅니다. 그래서 다 걸러져서 빈 배열인데 커서는 0이 아닐 수 있습니다.
+                let found: Vec<&[u8]> = match &pattern {
+                    Some(pattern) => visited
+                        .into_iter()
+                        .filter(|key| glob::matches(pattern, key))
+                        .collect(),
+                    None => visited,
+                };
+                // 응답은 [다음 커서, [키 …]] 두 칸입니다. 커서는 정수가 아니라 문자열로 보냅니다.
+                let mut reply = array_header(2);
+                reply.extend_from_slice(&bulk_string(next.to_string().as_bytes()));
+                reply.extend_from_slice(&bulk_array(&found));
+                reply
+            }
+            Command::Type { key } => {
+                // 종류를 묻는 커맨드라 WRONGTYPE이 없습니다. 값 종류가 늘면 이 `match`가 컴파일 에러를 냅니다.
+                let name: &[u8] = match entries.live(&key, now).map(|entry| &entry.value) {
+                    None => b"none",
+                    Some(Value::Str(_)) => b"string",
+                    Some(Value::List(_)) => b"list",
+                    Some(Value::Hash(_)) => b"hash",
+                };
+                // `+string`처럼 상태 응답(Simple String)입니다. `$6 string`(Bulk String)이 아닙니다.
+                let mut reply = b"+".to_vec();
+                reply.extend_from_slice(name);
+                reply.extend_from_slice(b"\r\n");
+                reply
+            }
         };
         Ok(Outcome::Reply(reply))
     }
@@ -968,6 +1039,80 @@ fn incr_field(fields: &mut Fields, field: Vec<u8>, delta: i64) -> Result<i64, Co
     let next = current.checked_add(delta).ok_or(CommandError::Overflow)?;
     *value = next.to_string().into_bytes();
     Ok(next)
+}
+
+/// 키 목록을 Bulk String 배열로 씁니다. `KEYS`와 `SCAN`이 같이 씁니다.
+fn bulk_array(items: &[&[u8]]) -> Vec<u8> {
+    let mut reply = array_header(items.len());
+    for item in items {
+        reply.extend_from_slice(&bulk_string(item));
+    }
+    reply
+}
+
+/// `SCAN cursor [MATCH pattern] [COUNT count]`
+/// 커서를 먼저 보고, 옵션은 앞에서부터 하나씩 봅니다. 에러는 처음 걸린 것 하나만 나갑니다.
+fn parse_scan(args: Vec<Vec<u8>>) -> Result<Command, CommandError> {
+    let mut args = args.into_iter();
+    let Some(cursor) = args.next() else {
+        return Err(CommandError::WrongArity("scan"));
+    };
+    let cursor = parse_cursor(&cursor).ok_or(CommandError::InvalidCursor)?;
+    let mut pattern = None;
+    // 진짜 Redis 기본값입니다.
+    let mut count = 10;
+    while let Some(option) = args.next() {
+        match option.to_ascii_uppercase().as_slice() {
+            // 같은 옵션을 또 쓰면 뒤의 것이 이깁니다.
+            b"MATCH" => pattern = Some(args.next().ok_or(CommandError::Syntax)?),
+            b"COUNT" => {
+                let value = args.next().ok_or(CommandError::Syntax)?;
+                let value = parse_integer(&value).ok_or(CommandError::NotInteger)?;
+                // 0과 음수는 숫자 에러가 아니라 문법 에러입니다.
+                count = usize::try_from(value)
+                    .ok()
+                    .filter(|&count| count >= 1)
+                    .ok_or(CommandError::Syntax)?;
+            }
+            // `TYPE` 옵션도 진짜 Redis에는 있지만 이번 범위가 아니라서 여기로 옵니다.
+            _ => return Err(CommandError::Syntax),
+        }
+    }
+    Ok(Command::Scan {
+        cursor,
+        pattern,
+        count,
+    })
+}
+
+/// 진짜 Redis(`string2ull`)처럼 읽습니다. 먼저 엄격한 정수로 읽어 보고, 딱 떨어지는 음수(`-1`)면 거부합니다.
+/// 그 밖에는 C의 `strtoull`과 같습니다. 앞 공백(` 1`), 부호 하나(`+1`), 앞의 0(`01`)을 받아 주고,
+/// `-`가 붙으면 u64에서 한 바퀴 돌려 읽습니다(`-01` → 18446744073709551615). 뒤에 뭐가 붙으면(`1 `) 거부합니다.
+fn parse_cursor(bytes: &[u8]) -> Option<u64> {
+    if parse_integer(bytes).is_some_and(|number| number < 0) {
+        return None;
+    }
+    // C의 isspace가 공백으로 보는 6글자입니다. Rust의 `is_ascii_whitespace`는 \x0b를 빼서 따로 적습니다.
+    // 전부 공백이면(빈 문자열 포함) 숫자가 없어서 거부합니다.
+    let start = bytes
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))?;
+    let rest = &bytes[start..];
+    let (negative, digits) = match rest.split_first() {
+        Some((b'+', digits)) => (false, digits),
+        Some((b'-', digits)) => (true, digits),
+        _ => (false, rest),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // u64에 안 들어가면 `parse`가 실패해서 거부합니다.
+    let value: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    })
 }
 
 /// `HSET key field value [field value ...]`
@@ -1218,6 +1363,7 @@ impl CommandError {
             CommandError::TimeoutNegative => b"ERR timeout is negative".to_vec(),
             CommandError::TimeoutOutOfRange => b"ERR timeout is out of range".to_vec(),
             CommandError::HashValueNotInteger => b"ERR hash value is not an integer".to_vec(),
+            CommandError::InvalidCursor => b"ERR invalid cursor".to_vec(),
         }
     }
 }
@@ -2446,5 +2592,252 @@ mod tests {
         assert_eq!(run(&["HDEL", "h"]), wrong("hdel"));
         assert_eq!(run(&["HINCRBY", "h", "f"]), wrong("hincrby"));
         assert_eq!(run(&["HINCRBY", "h", "f", "1", "2"]), wrong("hincrby"));
+    }
+
+    /// `SCAN` 응답을 (다음 커서, 키 목록)으로 풉니다. 테스트에서만 쓰는 작은 RESP 읽기입니다.
+    fn parse_scan_reply(reply: &[u8]) -> (u64, Vec<Vec<u8>>) {
+        let text = reply.to_vec();
+        let mut lines = text
+            .split(|&byte| byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap());
+        assert_eq!(lines.next().unwrap(), b"*2");
+        lines.next().unwrap(); // $길이
+        let cursor = std::str::from_utf8(lines.next().unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let count: usize = std::str::from_utf8(&lines.next().unwrap()[1..])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut keys = Vec::new();
+        for _ in 0..count {
+            lines.next().unwrap(); // $길이
+            keys.push(lines.next().unwrap().to_vec());
+        }
+        (cursor, keys)
+    }
+
+    fn scan_once(db: &Db, cursor: u64, extra: &[&str]) -> (u64, Vec<Vec<u8>>) {
+        let cursor = cursor.to_string();
+        let mut parts = vec!["SCAN", cursor.as_str()];
+        parts.extend_from_slice(extra);
+        parse_scan_reply(&run_on(db, &parts))
+    }
+
+    #[test]
+    fn 키_1만_개를_scan으로_끝까지_돌면_하나도_안_빠지고_겹치지도_않는다() {
+        // 로드맵 S10의 완료 기준입니다.
+        let db = Db::default();
+        for n in 0..10_000 {
+            run_on(&db, &["SET", &format!("key:{n}"), "v"]);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut calls = 0;
+        let mut cursor = 0;
+        loop {
+            let (next, keys) = scan_once(&db, cursor, &["COUNT", "100"]);
+            for key in keys {
+                assert!(seen.insert(key), "같은 키가 두 번 나왔습니다");
+            }
+            calls += 1;
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(seen.len(), 10_000);
+        // 한 번에 다 주지 않고 100개쯤씩 나눠 줍니다.
+        assert!(calls >= 100, "{calls}번 만에 끝났습니다");
+    }
+
+    #[test]
+    fn 도는_도중에_키가_들어오고_나가도_처음부터_끝까지_있던_키는_다_나온다() {
+        let db = Db::default();
+        for n in 0..3_000 {
+            run_on(&db, &["SET", &format!("stay:{n}"), "v"]);
+            run_on(&db, &["SET", &format!("gone:{n}"), "v"]);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = 0;
+        let mut round = 0;
+        loop {
+            let (next, keys) = scan_once(&db, cursor, &["COUNT", "50"]);
+            seen.extend(keys);
+            // 부를 때마다 키를 지우고 새로 넣습니다. 진짜 Redis라면 이 사이에 해시 테이블 크기도 바뀝니다.
+            for n in 0..20 {
+                run_on(&db, &["DEL", &format!("gone:{}", round * 20 + n)]);
+                run_on(&db, &["SET", &format!("new:{round}:{n}"), "v"]);
+            }
+            round += 1;
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        for n in 0..3_000 {
+            assert!(
+                seen.contains(format!("stay:{n}").as_bytes()),
+                "stay:{n} 이 빠졌습니다"
+            );
+        }
+    }
+
+    #[test]
+    fn scan의_match는_훑은_다음에_거른다() {
+        let db = Db::default();
+        for n in 0..100 {
+            run_on(&db, &["SET", &format!("a:{n}"), "v"]);
+        }
+        run_on(&db, &["SET", "target", "v"]);
+        let mut found = Vec::new();
+        let mut empty_but_not_done = 0;
+        let mut cursor = 0;
+        loop {
+            let (next, keys) = scan_once(&db, cursor, &["MATCH", "tar*", "COUNT", "5"]);
+            if keys.is_empty() && next != 0 {
+                empty_but_not_done += 1;
+            }
+            found.extend(keys);
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(found, vec![b"target".to_vec()]);
+        // 걸러져서 빈 배열인데 커서는 0이 아닌 응답이 있습니다. 끝났는지는 커서로만 압니다.
+        assert!(empty_but_not_done > 0);
+    }
+
+    #[test]
+    fn scan은_만료된_키를_내지_않고_scan_줄도_맵과_같이_줄어든다() {
+        let db = Db::default();
+        let start = Instant::now();
+        run_at(&db, start, &["SET", "live", "v"]);
+        run_at(&db, start, &["SET", "dying", "v", "PX", "100"]);
+        run_at(&db, start, &["RPUSH", "q", "a"]);
+        run_at(&db, start, &["HSET", "h", "f", "v"]);
+        assert_eq!(db.lock().order_len(), 4);
+        let later = after(start, 200);
+        let (_, keys) = parse_scan_reply(&run_at(&db, later, &["SCAN", "0", "COUNT", "100"]));
+        assert!(!keys.contains(&b"dying".to_vec()));
+        assert_eq!(run_at(&db, later, &["KEYS", "dy*"]), b"*0\r\n");
+        // 지우는 길은 여럿입니다. 어느 길로 지워도 줄에서 같이 빠져야 합니다.
+        db.lock().remove_expired(later);
+        run_at(&db, later, &["LPOP", "q"]);
+        run_at(&db, later, &["HDEL", "h", "f"]);
+        assert_eq!(db.lock().order_len(), 1);
+        run_at(&db, later, &["SET", "live", "again"]);
+        assert_eq!(
+            db.lock().order_len(),
+            1,
+            "덮어쓰기는 줄에 또 세우지 않습니다"
+        );
+        run_at(&db, later, &["SET", "lazy", "v", "PX", "1"]);
+        run_at(&db, after(later, 10), &["GET", "lazy"]);
+        assert_eq!(db.lock().order_len(), 1);
+        assert_eq!(db.lock().count(), 1);
+    }
+
+    #[test]
+    fn scan과_keys의_응답_모양() {
+        let db = Db::default();
+        assert_eq!(run_on(&db, &["SCAN", "0"]), b"*2\r\n$1\r\n0\r\n*0\r\n");
+        assert_eq!(run_on(&db, &["KEYS", "*"]), b"*0\r\n");
+        run_on(&db, &["SET", "s10:abc", "v"]);
+        assert_eq!(run_on(&db, &["KEYS", "*"]), b"*1\r\n$7\r\ns10:abc\r\n");
+        assert_eq!(
+            run_on(&db, &["SCAN", "0", "MATCH", "s10:abc", "COUNT", "1000"]),
+            b"*2\r\n$1\r\n0\r\n*1\r\n$7\r\ns10:abc\r\n"
+        );
+        // 커서 끝값을 주면 더 볼 게 없어서 바로 끝입니다.
+        assert_eq!(
+            run_on(&db, &["SCAN", "18446744073709551615"]),
+            b"*2\r\n$1\r\n0\r\n*0\r\n"
+        );
+    }
+
+    #[test]
+    fn scan_커서와_옵션의_에러가_진짜_redis와_같다() {
+        let invalid = b"-ERR invalid cursor\r\n".to_vec();
+        let syntax = b"-ERR syntax error\r\n".to_vec();
+        let not_integer = b"-ERR value is not an integer or out of range\r\n".to_vec();
+        for cursor in [
+            "abc",
+            "-1",
+            "",
+            " ",
+            "1 ",
+            "0x10",
+            "1a",
+            "+ 1",
+            "++1",
+            "+",
+            "1.0",
+            "18446744073709551616",
+        ] {
+            assert_eq!(run(&["SCAN", cursor]), invalid, "커서 {cursor:?}");
+        }
+        // 진짜 Redis가 받아 주는 커서들입니다. 키가 없어서 전부 바로 끝납니다.
+        for cursor in [
+            "+1",
+            "01",
+            " 1",
+            "\t1",
+            "\n1",
+            " +1",
+            "-0",
+            "-01",
+            "00",
+            "18446744073709551615",
+            "-18446744073709551615",
+        ] {
+            assert_eq!(
+                run(&["SCAN", cursor]),
+                b"*2\r\n$1\r\n0\r\n*0\r\n",
+                "커서 {cursor:?}"
+            );
+        }
+        assert_eq!(parse_cursor(b"-01"), Some(u64::MAX));
+        assert_eq!(parse_cursor(b"-18446744073709551615"), Some(1));
+        assert_eq!(run(&["SCAN", "0", "COUNT", "0"]), syntax);
+        assert_eq!(run(&["SCAN", "0", "COUNT", "-1"]), syntax);
+        assert_eq!(run(&["SCAN", "0", "COUNT", "abc"]), not_integer);
+        assert_eq!(run(&["SCAN", "0", "COUNT", "+5"]), not_integer);
+        assert_eq!(
+            run(&["SCAN", "0", "COUNT", "9223372036854775808"]),
+            not_integer
+        );
+        assert_eq!(run(&["SCAN", "0", "COUNT"]), syntax);
+        assert_eq!(run(&["SCAN", "0", "MATCH"]), syntax);
+        assert_eq!(run(&["SCAN", "0", "FOO"]), syntax);
+        assert_eq!(run(&["SCAN", "0", "COUNT", "1", "MATCH"]), syntax);
+        // 앞에서부터 보고 처음 걸린 것 하나만 나갑니다. 커서가 제일 먼저입니다.
+        assert_eq!(run(&["SCAN", "abc", "COUNT", "0"]), invalid);
+        assert_eq!(run(&["SCAN", "0", "COUNT", "abc", "FOO"]), not_integer);
+        assert_eq!(run(&["SCAN", "0", "FOO", "COUNT", "abc"]), syntax);
+        let wrong = |name: &str| {
+            format!("-ERR wrong number of arguments for '{name}' command\r\n").into_bytes()
+        };
+        assert_eq!(run(&["SCAN"]), wrong("scan"));
+        assert_eq!(run(&["KEYS"]), wrong("keys"));
+        assert_eq!(run(&["KEYS", "a", "b"]), wrong("keys"));
+        assert_eq!(run(&["TYPE"]), wrong("type"));
+        assert_eq!(run(&["TYPE", "a", "b"]), wrong("type"));
+    }
+
+    #[test]
+    fn type은_값_종류를_상태_응답으로_답한다() {
+        let db = Db::default();
+        let start = Instant::now();
+        run_at(&db, start, &["SET", "s", "v"]);
+        run_at(&db, start, &["RPUSH", "l", "a"]);
+        run_at(&db, start, &["HSET", "h", "f", "v"]);
+        run_at(&db, start, &["SET", "e", "v", "PX", "50"]);
+        assert_eq!(run_at(&db, start, &["TYPE", "s"]), b"+string\r\n");
+        assert_eq!(run_at(&db, start, &["type", "l"]), b"+list\r\n");
+        assert_eq!(run_at(&db, start, &["TYPE", "h"]), b"+hash\r\n");
+        assert_eq!(run_at(&db, start, &["TYPE", "nope"]), b"+none\r\n");
+        assert_eq!(run_at(&db, after(start, 100), &["TYPE", "e"]), b"+none\r\n");
     }
 }

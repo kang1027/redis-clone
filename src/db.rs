@@ -1,6 +1,7 @@
 //! 모든 커넥션이 같이 쓰는 저장소입니다.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::mpsc::{SendError, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -79,6 +80,13 @@ impl Entry {
 #[derive(Default)]
 pub struct Entries {
     map: HashMap<Vec<u8>, Entry>,
+    /// `SCAN`이 훑는 줄입니다. 키마다 해시 값(서버가 켜져 있는 동안 바뀌지 않는 번호)을 붙여 번호 순서로 세워 둡니다.
+    /// 커서는 "이 번호부터 보면 된다"는 뜻의 번호 하나입니다. 키가 들어오고 나가도 남은 키의 번호는 그대로라서,
+    /// 처음부터 끝까지 있던 키는 커서가 그 번호를 지날 때 꼭 한 번 나옵니다.
+    /// 드물게 번호가 같은 키가 여럿일 수 있어서 번호마다 키 목록을 둡니다.
+    order: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// 번호를 매기는 해시 함수입니다. 저장소를 만들 때 한 번 정해지고 바뀌지 않습니다.
+    hasher: RandomState,
     /// 번호표 → 대기자입니다. 여기에 있으면 아직 아무 값도 못 받은 것입니다.
     waiters: HashMap<u64, Waiter>,
     /// 키마다 서 있는 사람 줄입니다. 번호표만 먼저 온 순서대로 들어 있습니다.
@@ -104,20 +112,68 @@ impl Entries {
     pub fn live(&mut self, key: &[u8], now: Instant) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|entry| entry.is_expired(now)) {
             self.map.remove(key);
+            self.leave_order(key);
         }
         self.map.get_mut(key)
     }
 
     /// 있던 값과 TTL은 통째로 바뀝니다.
     pub fn insert(&mut self, key: Vec<u8>, entry: Entry) {
+        if !self.map.contains_key(&key) {
+            // 새 키만 `SCAN` 줄에 세웁니다. 줄과 맵이 키를 각자 들고 있어야 해서 여기서 복사합니다.
+            let slot = self.hasher.hash_one(&key);
+            self.order.entry(slot).or_default().push(key.clone());
+        }
         self.map.insert(key, entry);
     }
 
     /// 살아 있던 키를 지웠으면 true입니다. 이미 만료된 키는 지우기만 하고 false입니다.
     pub fn remove(&mut self, key: &[u8], now: Instant) -> bool {
+        let Some(entry) = self.map.remove(key) else {
+            return false;
+        };
+        self.leave_order(key);
+        !entry.is_expired(now)
+    }
+
+    /// 맵에서 지운 키를 `SCAN` 줄에서도 뺍니다. 맵을 고치는 곳은 전부 이걸 같이 불러야 둘이 어긋나지 않습니다.
+    fn leave_order(&mut self, key: &[u8]) {
+        leave(&mut self.order, &self.hasher, key);
+    }
+
+    /// `SCAN` 한 번 분량입니다. `cursor` 번호부터 키를 `count`개쯤 훑고, (다음 커서, 훑은 것 중 살아 있는 키)를 돌려줍니다.
+    /// 다음 커서가 0이면 끝까지 본 것입니다. 번호가 같은 키는 나누지 않고 한 번에 냅니다. 나누면 커서로 중간을 가리킬 수 없습니다.
+    /// 저장소 전체가 아니라 훑은 만큼만 일하므로, 키가 아무리 많아도 한 번에 락을 오래 쥐지 않습니다.
+    pub fn scan(&self, cursor: u64, count: usize, now: Instant) -> (u64, Vec<&[u8]>) {
+        let mut found = Vec::new();
+        let mut visited = 0;
+        // `range(cursor..)`는 번호가 `cursor` 이상인 칸부터 순서대로 빌려줍니다. 앞 칸은 건너뛰지 않고 아예 안 봅니다.
+        for (&slot, keys) in self.order.range(cursor..) {
+            // `count`는 1 이상이라, 여기서 멈출 때는 이미 앞 칸을 하나 이상 본 뒤입니다.
+            // 그래서 `slot`은 앞 칸 번호보다 커서 0일 수 없고, 0을 "끝"이라는 뜻으로 써도 헷갈리지 않습니다.
+            if visited >= count {
+                return (slot, found);
+            }
+            for key in keys {
+                visited += 1;
+                if self
+                    .map
+                    .get(key)
+                    .is_some_and(|entry| !entry.is_expired(now))
+                {
+                    found.push(key.as_slice());
+                }
+            }
+        }
+        (0, found)
+    }
+
+    /// `KEYS`용입니다. 살아 있는 키를 전부 빌려줍니다. 저장소 전체를 한 번에 훑습니다.
+    pub fn keys(&self, now: Instant) -> impl Iterator<Item = &[u8]> {
         self.map
-            .remove(key)
-            .is_some_and(|entry| !entry.is_expired(now))
+            .iter()
+            .filter(move |(_, entry)| !entry.is_expired(now))
+            .map(|(key, _)| key.as_slice())
     }
 
     /// DBSIZE용입니다. 진짜 Redis처럼 만료됐지만 아직 안 지워진 키도 셉니다.
@@ -127,7 +183,17 @@ impl Entries {
 
     /// 만료된 키를 전부 지웁니다 (active expiration). `retain`은 true를 돌려준 것만 남깁니다.
     pub fn remove_expired(&mut self, now: Instant) {
-        self.map.retain(|_, entry| !entry.is_expired(now));
+        // 맵을 한 번만 훑고, 지우는 키만 `SCAN` 줄에서 뺍니다. 줄 전체를 다시 훑으면 키가 100만 개일 때
+        // 100ms마다 락을 100ms 넘게 쥐어서, 그동안 `PING`도 기다립니다(실측).
+        // 세 필드를 따로 빌려 두면, 맵을 고치는 클로저 안에서 줄을 고치고 해시 함수를 읽을 수 있습니다.
+        let (order, hasher) = (&mut self.order, &self.hasher);
+        self.map.retain(|key, entry| {
+            let expired = entry.is_expired(now);
+            if expired {
+                leave(order, hasher, key);
+            }
+            !expired
+        });
     }
 
     /// 대기자를 기다리는 키마다 줄 맨 뒤에 세우고 번호표를 돌려줍니다.
@@ -200,6 +266,7 @@ impl Entries {
     /// `EXEC` 안에서 이 키에 값이 들어왔다고 적어 둡니다. 기다리는 사람이 없으면 적지 않습니다.
     pub fn mark_ready(&mut self, key: &[u8]) {
         if self.queues.contains_key(key) && !self.ready.iter().any(|ready| ready == key) {
+            // 키 이름을 한 벌 복사해 둡니다. 원본은 저장소의 키로 쓰여야 합니다.
             self.ready.push(key.to_vec());
         }
     }
@@ -256,10 +323,29 @@ impl Entries {
         self.waiters.len()
     }
 
+    /// 테스트가 `SCAN` 줄과 맵이 같은 키를 들고 있는지 확인하는 데 씁니다.
+    #[cfg(test)]
+    pub fn order_len(&self) -> usize {
+        self.order.values().map(Vec::len).sum()
+    }
+
     /// 테스트가 "끊긴 커넥션의 WATCH 기록이 남지 않았는지"를 확인하는 데 씁니다.
     #[cfg(test)]
     pub fn watched_count(&self) -> usize {
         self.watched.len()
+    }
+}
+
+/// `SCAN` 줄에서 키 하나를 뺍니다. 그 번호 칸이 비면 칸도 지웁니다.
+/// `Entries`의 메서드가 아닌 이유: `remove_expired`가 맵을 고치는 도중에 불러야 해서, `self` 전체가 아니라 필드 두 개만 받습니다.
+fn leave(order: &mut BTreeMap<u64, Vec<Vec<u8>>>, hasher: &RandomState, key: &[u8]) {
+    let slot = hasher.hash_one(key);
+    let Some(keys) = order.get_mut(&slot) else {
+        return;
+    };
+    keys.retain(|kept| kept != key);
+    if keys.is_empty() {
+        order.remove(&slot);
     }
 }
 
