@@ -1,0 +1,113 @@
+# 세션 8: HSET / HGET / HGETALL / HDEL / HINCRBY
+#
+# 주의: HGETALL 순서는 필드가 512개 이하이고 필드·값이 64바이트 이하일 때만 진짜 Redis와 같습니다.
+#       그보다 커지면 진짜 Redis는 해시 테이블로 바꿔 저장해서 순서가 섞입니다. 이 파일은 그 아래에서만 봅니다.
+#       정수 :1 과 문자열 "1", nil 과 빈 문자열은 redis-cli 출력에서 구분되지 않습니다. 바이트는 단위 테스트에서 봅니다.
+#       키 이름은 전부 h8: 로 시작합니다.
+
+# 넣은 순서대로 나옵니다
+HSET h8:u name kim age 30 city seoul
+HGETALL h8:u
+HGET h8:u age
+HGET h8:u nope
+
+# 있던 필드는 자리 그대로 값만 바뀌고, 새 필드는 맨 뒤입니다. 응답은 새로 생긴 필드 수입니다
+HSET h8:u age 31 job dev
+HGETALL h8:u
+
+# 지우면 뒤가 당겨지고, 다시 넣으면 맨 뒤입니다
+HDEL h8:u name
+HGETALL h8:u
+HSET h8:u name lee
+HGETALL h8:u
+HDEL h8:u age age nope
+HDEL h8:u nope
+HGETALL h8:u
+
+# 같은 필드를 한 번에 두 번 쓰면 뒤의 값이 남고 1개로 셉니다
+HSET h8:d x 1 x 2
+HGET h8:d x
+
+# 마지막 필드를 지우면 키도 사라집니다
+HDEL h8:d x
+EXISTS h8:d
+HGETALL h8:d
+
+# 없는 키
+HGETALL h8:none
+HGET h8:none f
+HDEL h8:none f
+EXISTS h8:none
+
+# HINCRBY
+HINCRBY h8:n hits 5
+HINCRBY h8:n hits -7
+HINCRBY h8:n hits 0
+HINCRBY h8:n new 1
+HGETALL h8:n
+HINCRBY h8:n hits abc
+HINCRBY h8:n hits 1.5
+HINCRBY h8:n hits 9223372036854775808
+HSET h8:n big 9223372036854775807
+HINCRBY h8:n big 1
+HINCRBY h8:n big -1
+HSET h8:n neg -9223372036854775808
+HINCRBY h8:n neg -1
+HSET h8:n word hello plus +5 zero 010 empty ""
+HINCRBY h8:n word 1
+HINCRBY h8:n plus 1
+HINCRBY h8:n zero 1
+HGETALL h8:n
+
+# 타입이 다르면 WRONGTYPE이고, 인자 에러가 먼저입니다
+SET h8:s str
+HSET h8:s f v
+HGET h8:s f
+HGETALL h8:s
+HDEL h8:s f
+HINCRBY h8:s f 1
+HINCRBY h8:s f x
+RPUSH h8:l a
+HGET h8:l f
+HSET h8:l f v
+GET h8:u
+LPUSH h8:u x
+INCR h8:u
+LLEN h8:u
+
+# 타입을 안 따지는 커맨드는 해시에도 됩니다. TTL은 필드를 고쳐도 그대로입니다
+EXPIRE h8:u 100
+HSET h8:u extra 1
+HINCRBY h8:u count 1
+TTL h8:u
+EXISTS h8:u
+SET h8:u overwritten
+GET h8:u
+TTL h8:u
+
+# 대소문자
+hset h8:c Field Value
+HGET h8:c field
+hget h8:c Field
+hGetAll h8:c
+
+# 인자 개수
+HSET
+HSET h8:x
+HSET h8:x a
+HSET h8:x a 1 b
+HGET
+HGET h8:x
+HGET h8:x a b
+HGETALL
+HGETALL a b
+HDEL
+HDEL h8:x
+HINCRBY
+HINCRBY h8:x f
+HINCRBY h8:x f 1 2
+EXISTS h8:x
+
+# 이 파일이 남긴 키를 지웁니다. 우리 서버는 FLUSHALL이 없어서, 남겨 두면 다음 파일의 DBSIZE가 깨집니다
+DEL h8:u h8:n h8:s h8:l h8:c
+DBSIZE

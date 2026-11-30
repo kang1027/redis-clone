@@ -72,6 +72,28 @@ enum Command {
         /// 이 시각까지 기다립니다. None이면 timeout 0, 즉 값이 올 때까지 기다립니다.
         deadline: Option<Instant>,
     },
+    /// (필드, 값) 쌍이 하나 이상 들어 있습니다.
+    HSet {
+        key: Vec<u8>,
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    HGet {
+        key: Vec<u8>,
+        field: Vec<u8>,
+    },
+    HGetAll {
+        key: Vec<u8>,
+    },
+    /// 필드가 하나 이상 들어 있습니다.
+    HDel {
+        key: Vec<u8>,
+        fields: Vec<Vec<u8>>,
+    },
+    HIncrBy {
+        key: Vec<u8>,
+        field: Vec<u8>,
+        delta: i64,
+    },
 }
 
 /// 커맨드를 실행한 결과입니다. 거의 전부 바로 보낼 응답이고, 빈 리스트를 만난 `BLPOP`/`BRPOP`만 `Block`입니다.
@@ -168,6 +190,8 @@ enum CommandError {
     TimeoutNegative,
     /// 숫자이긴 한데 밀리초로 바꾸면 i64에 안 들어갑니다. `inf`도 여기입니다.
     TimeoutOutOfRange,
+    /// `HINCRBY`로 더하려는 필드의 값이 정수가 아닙니다. 인자가 정수가 아닐 때(`NotInteger`)와 문구가 다릅니다.
+    HashValueNotInteger,
 }
 
 /// `now`는 이 명령을 처리하는 시각입니다. 테스트는 여기에 "200초 뒤"를 넘겨서 sleep 없이 만료를 확인합니다.
@@ -306,6 +330,33 @@ impl Command {
             },
             b"BLPOP" => parse_blocking_pop(args, End::Left, "blpop", now),
             b"BRPOP" => parse_blocking_pop(args, End::Right, "brpop", now),
+            b"HSET" => parse_hset(args),
+            b"HGET" => match <[Vec<u8>; 2]>::try_from(args) {
+                Ok([key, field]) => Ok(Command::HGet { key, field }),
+                Err(_) => Err(CommandError::WrongArity("hget")),
+            },
+            b"HGETALL" => match <[Vec<u8>; 1]>::try_from(args) {
+                Ok([key]) => Ok(Command::HGetAll { key }),
+                Err(_) => Err(CommandError::WrongArity("hgetall")),
+            },
+            b"HDEL" => {
+                let mut args = args.into_iter();
+                let Some(key) = args.next() else {
+                    return Err(CommandError::WrongArity("hdel"));
+                };
+                let fields: Vec<Vec<u8>> = args.collect();
+                if fields.is_empty() {
+                    return Err(CommandError::WrongArity("hdel"));
+                }
+                Ok(Command::HDel { key, fields })
+            }
+            b"HINCRBY" => match <[Vec<u8>; 3]>::try_from(args) {
+                Ok([key, field, delta]) => {
+                    let delta = parse_integer(&delta).ok_or(CommandError::NotInteger)?;
+                    Ok(Command::HIncrBy { key, field, delta })
+                }
+                Err(_) => Err(CommandError::WrongArity("hincrby")),
+            },
             _ => Err(CommandError::Unknown { name, args }),
         }
     }
@@ -519,6 +570,99 @@ impl Command {
                     deadline,
                 }));
             }
+            Command::HSet { key, pairs } => {
+                let mut entries = db.lock();
+                let added = match entries.live(&key, now) {
+                    // 걸려 있던 TTL은 그대로입니다. 바뀌는 건 해시 안의 줄뿐입니다.
+                    Some(entry) => set_fields(as_hash(&mut entry.value)?, pairs),
+                    None => {
+                        let mut fields = Vec::new();
+                        let added = set_fields(&mut fields, pairs);
+                        let value = Value::Hash(fields);
+                        entries.insert(
+                            key,
+                            Entry {
+                                value,
+                                expires_at: None,
+                            },
+                        );
+                        added
+                    }
+                };
+                integer(added)
+            }
+            Command::HGet { key, field } => {
+                let mut entries = db.lock();
+                let Some(entry) = entries.live(&key, now) else {
+                    return Ok(Outcome::Reply(null_bulk_string()));
+                };
+                let fields = as_hash(&mut entry.value)?;
+                match field_position(fields, &field) {
+                    Some(index) => bulk_string(&fields[index].1),
+                    None => null_bulk_string(),
+                }
+            }
+            Command::HGetAll { key } => {
+                let mut entries = db.lock();
+                // 없는 키는 nil이 아니라 빈 배열입니다. `LRANGE`와 같습니다.
+                let Some(entry) = entries.live(&key, now) else {
+                    return Ok(Outcome::Reply(array_header(0)));
+                };
+                let fields = as_hash(&mut entry.value)?;
+                // 필드와 값을 따로따로 한 칸씩 씁니다. 쌍이 3개면 6칸짜리 배열입니다.
+                let mut reply = array_header(fields.len() * 2);
+                for (field, value) in fields.iter() {
+                    reply.extend_from_slice(&bulk_string(field));
+                    reply.extend_from_slice(&bulk_string(value));
+                }
+                reply
+            }
+            Command::HDel {
+                key,
+                fields: targets,
+            } => {
+                let mut entries = db.lock();
+                let Some(entry) = entries.live(&key, now) else {
+                    return Ok(Outcome::Reply(integer(0)));
+                };
+                let fields = as_hash(&mut entry.value)?;
+                let mut removed = 0;
+                for target in &targets {
+                    // 같은 필드가 두 번 오면 두 번째에는 이미 없어서 세지 않습니다. (`HDEL h a a` → 1)
+                    if let Some(index) = field_position(fields, target) {
+                        // `remove`는 뒤 칸들을 한 칸씩 당겨서 순서를 지킵니다.
+                        // 더 빠른 `swap_remove`는 맨 끝 칸을 빈자리로 옮겨서 `HGETALL` 순서가 진짜 Redis와 달라집니다.
+                        fields.remove(index);
+                        removed += 1;
+                    }
+                }
+                // 마지막 필드가 빠졌으면 키도 지웁니다. 빈 리스트와 같은 규칙입니다.
+                if fields.is_empty() {
+                    entries.remove(&key, now);
+                }
+                integer(removed)
+            }
+            Command::HIncrBy { key, field, delta } => {
+                let mut entries = db.lock();
+                let next = match entries.live(&key, now) {
+                    Some(entry) => incr_field(as_hash(&mut entry.value)?, field, delta)?,
+                    None => {
+                        // 빈 줄에서 시작하면 0 + delta라서 실패할 수 없습니다.
+                        let mut fields = Vec::new();
+                        let next = incr_field(&mut fields, field, delta)?;
+                        let value = Value::Hash(fields);
+                        entries.insert(
+                            key,
+                            Entry {
+                                value,
+                                expires_at: None,
+                            },
+                        );
+                        next
+                    }
+                };
+                integer(next)
+            }
         };
         Ok(Outcome::Reply(reply))
     }
@@ -558,7 +702,7 @@ fn incr_by(
 fn as_string(value: &mut Value) -> Result<&mut Vec<u8>, CommandError> {
     match value {
         Value::Str(bytes) => Ok(bytes),
-        Value::List(_) => Err(CommandError::WrongType),
+        Value::List(_) | Value::Hash(_) => Err(CommandError::WrongType),
     }
 }
 
@@ -566,8 +710,72 @@ fn as_string(value: &mut Value) -> Result<&mut Vec<u8>, CommandError> {
 fn as_list(value: &mut Value) -> Result<&mut VecDeque<Vec<u8>>, CommandError> {
     match value {
         Value::List(list) => Ok(list),
-        Value::Str(_) => Err(CommandError::WrongType),
+        Value::Str(_) | Value::Hash(_) => Err(CommandError::WrongType),
     }
+}
+
+/// 해시 커맨드가 값을 꺼낼 때 거칩니다. 돌려주는 건 저장소 안의 줄을 가리키는 빌림이라, 고치면 저장소가 바로 바뀝니다.
+fn as_hash(value: &mut Value) -> Result<&mut Fields, CommandError> {
+    match value {
+        Value::Hash(fields) => Ok(fields),
+        Value::Str(_) | Value::List(_) => Err(CommandError::WrongType),
+    }
+}
+
+/// 해시 하나의 (필드, 값) 줄입니다. 넣은 순서가 곧 `HGETALL`의 순서입니다.
+type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// 필드가 몇 번째 칸에 있는지 앞에서부터 하나씩 봅니다. 필드가 적다는 전제라 이걸로 충분합니다.
+fn field_position(fields: &Fields, field: &[u8]) -> Option<usize> {
+    fields.iter().position(|(name, _)| name == field)
+}
+
+/// 쌍을 인자 순서대로 씁니다. 있던 필드는 그 자리에서 값만 바뀌고, 새 필드는 맨 뒤에 붙습니다.
+/// 같은 필드가 두 번 오면(`HSET h a 1 a 2`) 두 번째가 첫 번째를 고치는 셈이라 새로 생긴 건 1개입니다.
+fn set_fields(fields: &mut Fields, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> i64 {
+    let mut added = 0;
+    for (field, value) in pairs {
+        match field_position(fields, &field) {
+            Some(index) => fields[index].1 = value,
+            None => {
+                fields.push((field, value));
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
+/// 필드의 값을 정수로 읽어 더합니다. 없는 필드는 0에서 시작합니다.
+/// 값이 숫자가 아니면 `INCR`과 다른 문구(hash value is not an integer)입니다.
+fn incr_field(fields: &mut Fields, field: Vec<u8>, delta: i64) -> Result<i64, CommandError> {
+    let Some(index) = field_position(fields, &field) else {
+        fields.push((field, delta.to_string().into_bytes()));
+        return Ok(delta);
+    };
+    let value = &mut fields[index].1;
+    let current = parse_integer(value).ok_or(CommandError::HashValueNotInteger)?;
+    let next = current.checked_add(delta).ok_or(CommandError::Overflow)?;
+    *value = next.to_string().into_bytes();
+    Ok(next)
+}
+
+/// `HSET key field value [field value ...]`
+fn parse_hset(args: Vec<Vec<u8>>) -> Result<Command, CommandError> {
+    // 키 하나 뒤에 (필드, 값)이 한 쌍 이상 있어야 합니다. 쌍이 안 맞으면(`HSET h a 1 b`) 인자 개수 에러입니다.
+    if args.len() < 3 || args.len().is_multiple_of(2) {
+        return Err(CommandError::WrongArity("hset"));
+    }
+    let mut args = args.into_iter();
+    let Some(key) = args.next() else {
+        return Err(CommandError::WrongArity("hset"));
+    };
+    let mut pairs = Vec::new();
+    // 남은 인자에서 두 개씩 꺼냅니다. 개수를 위에서 확인해서 값이 모자라는 쌍은 없습니다.
+    while let (Some(field), Some(value)) = (args.next(), args.next()) {
+        pairs.push((field, value));
+    }
+    Ok(Command::HSet { key, pairs })
 }
 
 /// `LPUSH key value [value ...]`, `RPUSH key value [value ...]`
@@ -810,6 +1018,7 @@ impl CommandError {
             CommandError::TimeoutNotFloat => b"ERR timeout is not a float or out of range".to_vec(),
             CommandError::TimeoutNegative => b"ERR timeout is negative".to_vec(),
             CommandError::TimeoutOutOfRange => b"ERR timeout is out of range".to_vec(),
+            CommandError::HashValueNotInteger => b"ERR hash value is not an integer".to_vec(),
         }
     }
 }
@@ -1880,5 +2089,163 @@ mod tests {
             }
         });
         assert_eq!(run_on(&db, &["GET", "n"]), b"$4\r\n8000\r\n");
+    }
+
+    /// 기대 바이트는 진짜 Redis 8.10.2에 같은 순서로 보내서 받은 값입니다.
+    #[test]
+    fn hgetall은_넣은_순서대로이고_고치면_자리_그대로_지우면_당겨진다() {
+        let db = Db::default();
+        assert_eq!(
+            run_on(&db, &["HSET", "h", "b", "1", "a", "2", "c", "3"]),
+            b":3\r\n"
+        );
+        assert_eq!(
+            run_on(&db, &["HGETALL", "h"]),
+            b"*6\r\n$1\r\nb\r\n$1\r\n1\r\n$1\r\na\r\n$1\r\n2\r\n$1\r\nc\r\n$1\r\n3\r\n"
+        );
+        // 있던 a는 두 번째 자리에서 값만 바뀌고, 새 d는 맨 뒤입니다. 새로 생긴 필드만 셉니다.
+        assert_eq!(run_on(&db, &["HSET", "h", "a", "9", "d", "4"]), b":1\r\n");
+        assert_eq!(
+            run_on(&db, &["HGETALL", "h"]),
+            b"*8\r\n$1\r\nb\r\n$1\r\n1\r\n$1\r\na\r\n$1\r\n9\r\n$1\r\nc\r\n$1\r\n3\r\n$1\r\nd\r\n$1\r\n4\r\n"
+        );
+        // 맨 앞 b를 지우면 나머지가 순서대로 당겨집니다. `swap_remove`였다면 d가 맨 앞에 옵니다.
+        assert_eq!(run_on(&db, &["HDEL", "h", "b"]), b":1\r\n");
+        assert_eq!(
+            run_on(&db, &["HGETALL", "h"]),
+            b"*6\r\n$1\r\na\r\n$1\r\n9\r\n$1\r\nc\r\n$1\r\n3\r\n$1\r\nd\r\n$1\r\n4\r\n"
+        );
+        // 지웠다가 다시 넣으면 맨 뒤입니다.
+        assert_eq!(run_on(&db, &["HSET", "h", "b", "5"]), b":1\r\n");
+        assert_eq!(
+            run_on(&db, &["HGETALL", "h"]),
+            b"*8\r\n$1\r\na\r\n$1\r\n9\r\n$1\r\nc\r\n$1\r\n3\r\n$1\r\nd\r\n$1\r\n4\r\n$1\r\nb\r\n$1\r\n5\r\n"
+        );
+    }
+
+    #[test]
+    fn 같은_필드를_한_번에_두_번_써도_한_개다() {
+        let db = Db::default();
+        assert_eq!(run_on(&db, &["HSET", "h", "x", "1", "x", "2"]), b":1\r\n");
+        assert_eq!(run_on(&db, &["HGET", "h", "x"]), b"$1\r\n2\r\n");
+        assert_eq!(run_on(&db, &["HDEL", "h", "x", "x", "zz"]), b":1\r\n");
+    }
+
+    #[test]
+    fn 없는_해시와_없는_필드의_모양() {
+        let db = Db::default();
+        assert_eq!(run_on(&db, &["HGETALL", "nope"]), b"*0\r\n");
+        assert_eq!(run_on(&db, &["HGET", "nope", "f"]), b"$-1\r\n");
+        assert_eq!(run_on(&db, &["HDEL", "nope", "f"]), b":0\r\n");
+        run_on(&db, &["HSET", "h", "f", "v"]);
+        assert_eq!(run_on(&db, &["HGET", "h", "nope"]), b"$-1\r\n");
+        // 빈 필드 이름과 빈 값도 한 쌍입니다.
+        assert_eq!(run_on(&db, &["HSET", "e", "", ""]), b":1\r\n");
+        assert_eq!(
+            run_on(&db, &["HGETALL", "e"]),
+            b"*2\r\n$0\r\n\r\n$0\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn 마지막_필드를_지우면_키도_사라진다() {
+        let db = Db::default();
+        run_on(&db, &["HSET", "h", "f", "v"]);
+        assert_eq!(run_on(&db, &["HDEL", "h", "f"]), b":1\r\n");
+        assert_eq!(run_on(&db, &["EXISTS", "h"]), b":0\r\n");
+        assert_eq!(db.lock().count(), 0);
+    }
+
+    #[test]
+    fn hincrby는_없으면_0에서_시작하고_값이_숫자가_아니면_다른_문구다() {
+        let db = Db::default();
+        assert_eq!(run_on(&db, &["HINCRBY", "h", "n", "5"]), b":5\r\n");
+        assert_eq!(run_on(&db, &["HINCRBY", "h", "n", "-7"]), b":-2\r\n");
+        assert_eq!(run_on(&db, &["HINCRBY", "new", "f", "3"]), b":3\r\n");
+        assert_eq!(
+            run_on(&db, &["HGETALL", "new"]),
+            b"*2\r\n$1\r\nf\r\n$1\r\n3\r\n"
+        );
+        // 인자가 숫자가 아니면 INCRBY와 같은 문구, 저장된 값이 숫자가 아니면 해시 전용 문구입니다.
+        assert_eq!(
+            run_on(&db, &["HINCRBY", "h", "n", "abc"]),
+            b"-ERR value is not an integer or out of range\r\n"
+        );
+        for bad in [" 1", "+5", "010", "abc"] {
+            run_on(&db, &["HSET", "h", "s", bad]);
+            assert_eq!(
+                run_on(&db, &["HINCRBY", "h", "s", "1"]),
+                b"-ERR hash value is not an integer\r\n"
+            );
+        }
+        run_on(&db, &["HSET", "h", "big", "9223372036854775807"]);
+        assert_eq!(
+            run_on(&db, &["HINCRBY", "h", "big", "1"]),
+            b"-ERR increment or decrement would overflow\r\n"
+        );
+        // 에러가 나면 값은 그대로입니다.
+        assert_eq!(
+            run_on(&db, &["HGET", "h", "big"]),
+            b"$19\r\n9223372036854775807\r\n"
+        );
+    }
+
+    #[test]
+    fn 해시와_다른_종류는_서로_wrongtype이다() {
+        let db = Db::default();
+        let wrongtype = b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+        run_on(&db, &["SET", "s", "v"]);
+        assert_eq!(run_on(&db, &["HSET", "s", "f", "v"]), wrongtype);
+        assert_eq!(run_on(&db, &["HGET", "s", "f"]), wrongtype);
+        assert_eq!(run_on(&db, &["HGETALL", "s"]), wrongtype);
+        assert_eq!(run_on(&db, &["HDEL", "s", "f"]), wrongtype);
+        assert_eq!(run_on(&db, &["HINCRBY", "s", "f", "1"]), wrongtype);
+        // 인자 에러가 타입 에러보다 먼저입니다.
+        assert_eq!(
+            run_on(&db, &["HINCRBY", "s", "f", "x"]),
+            b"-ERR value is not an integer or out of range\r\n"
+        );
+        run_on(&db, &["HSET", "h", "f", "v"]);
+        assert_eq!(run_on(&db, &["GET", "h"]), wrongtype);
+        assert_eq!(run_on(&db, &["LPUSH", "h", "x"]), wrongtype);
+        assert_eq!(run_on(&db, &["INCR", "h"]), wrongtype);
+        // SET은 종류를 안 따지고 덮어씁니다.
+        assert_eq!(run_on(&db, &["SET", "h", "str"]), b"+OK\r\n");
+        assert_eq!(run_on(&db, &["GET", "h"]), b"$3\r\nstr\r\n");
+    }
+
+    #[test]
+    fn 해시의_ttl은_필드를_고쳐도_그대로다() {
+        let db = Db::default();
+        let start = Instant::now();
+        run_at(&db, start, &["HSET", "h", "f", "v"]);
+        run_at(&db, start, &["EXPIRE", "h", "100"]);
+        run_at(&db, start, &["HSET", "h", "g", "w"]);
+        run_at(&db, start, &["HINCRBY", "h", "n", "1"]);
+        assert_eq!(run_at(&db, start, &["TTL", "h"]), b":100\r\n");
+        // 만료되면 해시 커맨드에서도 없는 키입니다.
+        let later = after(start, 100_000);
+        assert_eq!(run_at(&db, later, &["HGETALL", "h"]), b"*0\r\n");
+        assert_eq!(run_at(&db, later, &["HINCRBY", "h", "n", "1"]), b":1\r\n");
+        assert_eq!(run_at(&db, later, &["TTL", "h"]), b":-1\r\n");
+    }
+
+    #[test]
+    fn 해시_커맨드의_인자_개수_에러() {
+        let wrong = |name: &str| {
+            format!("-ERR wrong number of arguments for '{name}' command\r\n").into_bytes()
+        };
+        assert_eq!(run(&["HSET"]), wrong("hset"));
+        assert_eq!(run(&["HSET", "h"]), wrong("hset"));
+        assert_eq!(run(&["HSET", "h", "a"]), wrong("hset"));
+        // 쌍이 안 맞아도 개수 에러입니다
+        assert_eq!(run(&["HSET", "h", "a", "1", "b"]), wrong("hset"));
+        assert_eq!(run(&["HGET", "h"]), wrong("hget"));
+        assert_eq!(run(&["HGET", "h", "a", "b"]), wrong("hget"));
+        assert_eq!(run(&["HGETALL"]), wrong("hgetall"));
+        assert_eq!(run(&["HGETALL", "a", "b"]), wrong("hgetall"));
+        assert_eq!(run(&["HDEL", "h"]), wrong("hdel"));
+        assert_eq!(run(&["HINCRBY", "h", "f"]), wrong("hincrby"));
+        assert_eq!(run(&["HINCRBY", "h", "f", "1", "2"]), wrong("hincrby"));
     }
 }
